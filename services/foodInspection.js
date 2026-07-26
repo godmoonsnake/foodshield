@@ -275,14 +275,21 @@ Do not miss any subtle cues of spoilage or physical contamination. Look closely 
     // Ensure the base64 string doesn't have the data URI prefix if it was passed with one
     const base64Data = imageBase64.replace(/^data:image\/[a-z]+;base64,/, "");
 
-    const result = await model.generateContent([
-      prompt,
-      {
-        inlineData: {
-          data: base64Data,
-          mimeType: mimeType
+    const timeoutPromise = new Promise((_, reject) =>
+      setTimeout(() => reject(new Error('Gemini API request timed out after 15s')), 15000)
+    );
+
+    const result = await Promise.race([
+      model.generateContent([
+        prompt,
+        {
+          inlineData: {
+            data: base64Data,
+            mimeType: mimeType
+          }
         }
-      }
+      ]),
+      timeoutPromise
     ]);
     
     const response = await result.response;
@@ -302,17 +309,25 @@ Do not miss any subtle cues of spoilage or physical contamination. Look closely 
 // ─────────────────────────────────────────────────────────
 // MATCH DETECTED INGREDIENTS TO SHELF LIFE DB
 // ─────────────────────────────────────────────────────────
-function matchIngredientToShelfLife(itemName) {
+function matchIngredientToShelfLife(itemName, condition = '') {
   const lower = itemName.toLowerCase().trim();
+  const cond = condition.toLowerCase();
 
   // Direct match
   if (SHELF_LIFE_DB[lower]) return { key: lower, data: SHELF_LIFE_DB[lower] };
 
-  // Partial match
-  for (const [key, data] of Object.entries(SHELF_LIFE_DB)) {
-    if (lower.includes(key) || key.includes(lower.split(' ')[0])) {
-      return { key, data };
-    }
+  // Collect all partial matches, then prefer ones matching the reported condition
+  const candidates = Object.entries(SHELF_LIFE_DB).filter(([key]) =>
+    lower.includes(key) || key.includes(lower.split(' ')[0])
+  );
+
+  if (candidates.length > 0) {
+    const conditionMatch = candidates.find(([key]) =>
+      (cond === 'raw' && key.startsWith('raw')) ||
+      (cond === 'cooked' && (key.startsWith('cooked') || key.startsWith('fried')))
+    );
+    const [key, data] = conditionMatch || candidates[0];
+    return { key, data };
   }
 
   // Fallback — generic cooked food
@@ -325,7 +340,7 @@ function matchIngredientToShelfLife(itemName) {
       notes: 'Unable to find specific data. Apply standard 2-hour room temperature rule.'
     }
   };
-}
+} 
 
 // ─────────────────────────────────────────────────────────
 // MAIN INSPECTION FUNCTION
@@ -339,7 +354,7 @@ async function inspectFood(imageBase64, mimeType, weatherData) {
 
   // Step 2: For each detected ingredient, compute safety window
   const ingredientAnalysis = (visionResult.detected_items || []).map(item => {
-    const match = matchIngredientToShelfLife(item.name);
+    const match = matchIngredientToShelfLife(item.name, item.condition);
     const adjustment = adjustForTemperature(
       match.data.safeHours,
       match.data.baseTempC,
@@ -373,10 +388,11 @@ async function inspectFood(imageBase64, mimeType, weatherData) {
   });
 
   // Step 3: Overall assessment — driven by worst ingredient
-  const riskRanking = { CRITICAL: 4, HIGH: 3, MODERATE: 2, LOW: 1 };
-  const worstIngredient = ingredientAnalysis.sort((a, b) =>
-    (riskRanking[b.risk] || 0) - (riskRanking[a.risk] || 0)
-  )[0];
+ const riskRanking = { CRITICAL: 4, HIGH: 3, MODERATE: 2, LOW: 1 };
+  const worstIngredient = ingredientAnalysis.reduce((worst, item) =>
+    (riskRanking[item.risk] || 0) > (riskRanking[worst?.risk] || 0) ? item : worst,
+    ingredientAnalysis[0]
+  );
 
   const shortestWindow = ingredientAnalysis.reduce((min, item) =>
     item.shelf_life.adjusted_safe_hours < min ? item.shelf_life.adjusted_safe_hours : min,
